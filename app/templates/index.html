@@ -1,0 +1,167 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <title>Paperless Exporter</title>
+    <script src="https://unpkg.com/htmx.org@1.9.10"></script>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <style>.htmx-indicator { display: none; } .htmx-request .htmx-indicator { display: inline; }</style>
+</head>
+<body class="bg-gray-100 flex h-screen overflow-hidden" hx-post="/search" hx-trigger="load" hx-target="#results-body">
+
+    <aside class="w-72 bg-slate-900 text-white p-6 flex flex-col shadow-xl">
+        <h2 class="text-xl font-bold mb-6 border-b border-slate-700 pb-4">Saved Searches</h2>
+        <ul id="saved-searches-list" class="space-y-2 overflow-y-auto flex-1">
+            {% for search in saved_searches %}
+            <li class="group flex justify-between items-center p-2 hover:bg-slate-800 rounded cursor-pointer transition text-sm" id="search-{{ search.id }}">
+                <div onclick="applySearch('{{ search.query_string or '' }}', '{{ search.tag_filter or '' }}', '{{ search.doc_type or '' }}', '{{ search.correspondent or '' }}', '{{ search.created_start or '' }}', '{{ search.created_end or '' }}')">
+                    <strong class="block">{{ search.name }}</strong>
+                </div>
+                <button hx-delete="/delete-search/{{ search.id }}" hx-target="#search-{{ search.id }}" hx-swap="outerHTML" class="opacity-0 group-hover:opacity-100 text-slate-400 hover:text-red-400 px-2 text-lg transition">&times;</button>
+            </li>
+            {% endfor %}
+        </ul>
+    </aside>
+
+    <main class="flex-1 p-8 flex flex-col overflow-hidden">
+        <header class="flex justify-between items-center mb-6">
+            <h1 class="text-2xl font-black text-slate-800 uppercase tracking-tight">Paperless Exporter</h1>
+            <div class="flex gap-2">
+                <button onclick="exportData('csv')" class="bg-emerald-600 hover:bg-emerald-700 text-white px-4 py-2 rounded-lg font-bold transition">CSV</button>
+                <button onclick="exportData('xlsx')" class="bg-blue-600 hover:bg-blue-700 text-white px-4 py-2 rounded-lg font-bold transition">XLSX</button>
+            </div>
+        </header>
+
+        <section class="bg-white p-6 rounded-2xl shadow-sm border border-gray-200 mb-6">
+            <form id="filter-form" hx-post="/search" hx-target="#results-body" hx-indicator="#spinner" class="space-y-4">
+                <div class="grid grid-cols-1 md:grid-cols-3 gap-4">
+                    <div>
+                        <label class="text-[10px] font-bold text-gray-400 uppercase mb-1 block">Title Includes</label>
+                        <input type="text" id="query" name="query" class="w-full border rounded-lg px-3 py-2 outline-none focus:ring-2 focus:ring-indigo-500">
+                    </div>
+                    <div>
+                        <label class="text-[10px] font-bold text-gray-400 uppercase mb-1 block">Created After</label>
+                        <input type="date" id="created_start" name="created_start" class="w-full border rounded-lg px-3 py-2 outline-none">
+                    </div>
+                    <div>
+                        <label class="text-[10px] font-bold text-gray-400 uppercase mb-1 block">Created Before</label>
+                        <input type="date" id="created_end" name="created_end" class="w-full border rounded-lg px-3 py-2 outline-none">
+                    </div>
+                    <div>
+                        <label class="text-[10px] font-bold text-gray-400 uppercase mb-1 block">Tag</label>
+                        <select name="tag" id="tag" class="w-full border rounded-lg px-3 py-2 outline-none">
+                            <option value="">All Tags</option>
+                            {% for tag in tags %}<option value="{{ tag.id }}">{{ tag.name }}</option>{% endfor %}
+                        </select>
+                    </div>
+                    <div>
+                        <label class="text-[10px] font-bold text-gray-400 uppercase mb-1 block">Doc Type</label>
+                        <select name="doc_type" id="doc_type" class="w-full border rounded-lg px-3 py-2 outline-none">
+                            <option value="">Any Type</option>
+                            {% for t in types %}<option value="{{ t.id }}">{{ t.name }}</option>{% endfor %}
+                        </select>
+                    </div>
+                    <div>
+                        <label class="text-[10px] font-bold text-gray-400 uppercase mb-1 block">Correspondent</label>
+                        <select name="correspondent" id="correspondent" class="w-full border rounded-lg px-3 py-2 outline-none">
+                            <option value="">Any Correspondent</option>
+                            {% for c in correspondents %}<option value="{{ c.id }}">{{ c.name }}</option>{% endfor %}
+                        </select>
+                    </div>
+                </div>
+
+                <div class="flex items-center justify-end gap-3 border-t pt-4">
+                    <div id="spinner" class="htmx-indicator mr-auto"><svg class="animate-spin h-5 w-5 text-indigo-600" fill="none" viewBox="0 0 24 24"><circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle><path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path></svg></div>
+                    <button type="button" onclick="clearFilters()" class="text-sm font-bold text-gray-400 hover:text-gray-600">Reset</button>
+                    <button type="submit" class="bg-indigo-600 text-white font-bold py-2 px-6 rounded-xl hover:bg-indigo-700 transition shadow-lg">Apply Filters</button>
+                </div>
+            </form>
+
+            <form hx-post="/save-search" hx-target="#saved-searches-list" hx-swap="beforeend" hx-on::after-request="this.reset()" class="mt-4 pt-4 border-t flex items-center gap-4">
+                <input type="text" name="name" placeholder="Save this view as..." class="flex-1 text-sm bg-gray-50 border rounded-lg px-3 py-1 outline-none" required>
+                
+                <input type="hidden" name="query" id="s_query">
+                <input type="hidden" name="tag" id="s_tag">
+                <input type="hidden" name="doc_type" id="s_type">
+                <input type="hidden" name="correspondent" id="s_corres">
+                <input type="hidden" name="created_start" id="s_start">
+                <input type="hidden" name="created_end" id="s_end">
+                
+                <button type="submit" onclick="syncFields()" class="text-xs font-bold text-indigo-600 hover:underline">Save Search</button>
+            </form>
+        </section>
+
+        <div class="bg-white flex-1 rounded-2xl shadow-sm border border-gray-200 overflow-hidden flex flex-col">
+            <div class="overflow-y-auto flex-1 h-full">
+                <table class="w-full text-left border-collapse">
+                    <thead class="bg-gray-50 sticky top-0 border-b">
+                        <tr>
+                            <th class="p-4 w-10">
+                                <input type="checkbox" id="select-all" onclick="toggleAll(this)" class="rounded border-gray-300">
+                            </th>
+                            <th class="p-4 text-[10px] font-bold text-gray-400 uppercase">ID</th>
+                            <th class="p-4 text-[10px] font-bold text-gray-400 uppercase">Title</th>
+                            <th class="p-4 text-[10px] font-bold text-gray-400 uppercase">Correspondent</th>
+                            <th class="p-4 text-[10px] font-bold text-gray-400 uppercase">Date</th>
+                            <th class="p-4 text-[10px] font-bold text-gray-400 uppercase">Action</th>
+                        </tr>
+                    </thead>
+                    <tbody id="results-body"></tbody>
+                </table>
+            </div>
+        </div>
+    </main>
+
+    <script>
+        // This function ensures the hidden "Save Search" inputs match the current filter state
+        function syncFields() {
+            document.getElementById('s_query').value = document.getElementById('query').value;
+            document.getElementById('s_tag').value = document.getElementById('tag').value;
+            document.getElementById('s_type').value = document.getElementById('doc_type').value;
+            document.getElementById('s_corres').value = document.getElementById('correspondent').value;
+            document.getElementById('s_start').value = document.getElementById('created_start').value;
+            document.getElementById('s_end').value = document.getElementById('created_end').value;
+        }
+        function clearFilters() {
+            document.getElementById('filter-form').reset();
+            document.getElementById('filter-form').dispatchEvent(new Event('submit'));
+        }
+        // This function ensures the hidden "Save Search" inputs match the current filter state
+        function applySearch(q, t, ty, c, s, e) {
+            // 1. Fill the visible form fields
+            document.getElementById('query').value = q || "";
+            document.getElementById('tag').value = t || "";
+            document.getElementById('doc_type').value = ty || "";
+            document.getElementById('correspondent').value = c || "";
+            document.getElementById('created_start').value = s || "";
+            document.getElementById('created_end').value = e || "";
+
+            // 2. Trigger HTMX to submit the form immediately
+            const filterForm = document.getElementById('filter-form');
+            htmx.trigger(filterForm, 'submit');
+        }
+        function exportData(format) {
+            // 1. Find all checked boxes
+            const checkboxes = document.querySelectorAll('input[name="selected_docs"]:checked');
+            const selectedIds = Array.from(checkboxes).map(cb => cb.value);
+            
+            // 2. Build the URL
+            let url = `/export/${format}`;
+            const params = new URLSearchParams(new FormData(document.getElementById('filter-form')));
+            
+            // 3. If IDs are selected, add them to the params
+            if (selectedIds.length > 0) {
+                params.append('ids', selectedIds.join(','));
+            }
+            
+            window.location.href = `${url}?${params.toString()}`;
+        }
+        function toggleAll(source) {
+            checkboxes = document.getElementsByName('selected_docs');
+            for(var i=0, n=checkboxes.length; i<n; i++) {
+                checkboxes[i].checked = source.checked;
+            }
+        }
+    </script>
+</body>
+</html>

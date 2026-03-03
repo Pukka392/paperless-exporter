@@ -1,0 +1,14 @@
+version: '3.8'
+
+services:
+  exporter:
+    build: .
+    ports:
+      - "3003:80"
+    environment:
+      - PAPERLESS_URL=http://your-paperless-ip:8000
+      - PAPERLESS_TOKEN=your_token_here
+    volumes:
+      - ./app:/code/app
+      - ./data:/code/data
+    restart: unless-stopped
