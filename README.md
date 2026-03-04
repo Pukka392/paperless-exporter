@@ -1,6 +1,6 @@
 # Paperless-ngx Exporter
 
-A custom dashboard for filtering, selecting, and exporting documents from **Paperless-ngx**. This tool bridges the gap between document storage and data analysis by flattening custom fields and mapping correspondent IDs to names.
+A custom dashboard for filtering, selecting, and exporting document info from **Paperless-ngx**. This tool bridges the gap between document storage and data analysis by flattening custom fields and mapping correspondent IDs to names.
 
 ## 🚀 Features
 * **Secure Auth:** JWT-based authentication with a "First Login" password setup flow.
