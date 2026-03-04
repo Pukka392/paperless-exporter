@@ -1,8 +1,13 @@
 fastapi
 uvicorn
-jinja2
 requests
 pandas
 openpyxl
-sqlmodel
+jinja2
 python-multipart
+sqlmodel
+passlib[bcrypt]
+pyjwt
+bcrypt==4.0.1
+xlsxwriter
+python-dotenv

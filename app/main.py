@@ -1,52 +1,180 @@
+import csv
+import io
 import os
 import requests
 import pandas as pd
 import math
 import logging
+import jwt
+from datetime import datetime, timedelta
 from typing import Optional, List
-from fastapi import FastAPI, Request, Form, HTTPException
-from fastapi.responses import HTMLResponse, FileResponse
+from fastapi import FastAPI, Request, Form, HTTPException, Depends, status, Response
+from fastapi.responses import HTMLResponse, FileResponse, RedirectResponse, StreamingResponse
 from fastapi.templating import Jinja2Templates
-from sqlmodel import Session, select
-from .database import engine, SavedSearch, create_db_and_tables
+from sqlmodel import Session, select, SQLModel, Field
+from passlib.context import CryptContext
+from .database import engine, SavedSearch, User, create_db_and_tables
+from dotenv import load_dotenv
 
+# --- Configuration & Logging ---
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
-app = FastAPI()
-templates = Jinja2Templates(directory="app/templates")
+load_dotenv()
 
+SECRET_KEY = os.getenv("SECRET_KEY", "p@perless-ex_porter-v1-secret-$(date +%s)")
+ALGORITHM = "HS256"
 PAPERLESS_URL = os.getenv("PAPERLESS_URL", "http://localhost:8000").rstrip('/')
 PAPERLESS_TOKEN = os.getenv("PAPERLESS_TOKEN", "")
 
+# Import your existing engine/models from your database file
+from .database import engine, SavedSearch, create_db_and_tables
+
+# --- Security Setup ---
+pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
+app = FastAPI()
+templates = Jinja2Templates(directory="app/templates")
+
+# --- Startup ---
 @app.on_event("startup")
 def on_startup():
     if not os.path.exists("./data"):
         os.makedirs("./data")
-    create_db_and_tables()
+    
+    # Create all tables (SavedSearch AND User)
+    SQLModel.metadata.create_all(engine)
+    
+    # Initialize default admin if not exists
+    with Session(engine) as session:
+        admin = session.exec(select(User).where(User.username == "admin")).first()
+        if not admin:
+            session.add(User(
+                username="admin", 
+                hashed_password=pwd_context.hash("admin"), 
+                is_first_login=True
+            ))
+            session.commit()
+
+# --- Auth Dependencies ---
+async def get_current_user(request: Request):
+    token = request.cookies.get("access_token")
+    if not token:
+        # We raise a custom error code (e.g., 401)
+        raise HTTPException(status_code=401, detail="Not logged in")
+    
+    try:
+        payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
+        username: str = payload.get("sub")
+        if username is None:
+            raise HTTPException(status_code=401, detail="Invalid session")
+        return username
+    except jwt.PyJWTError:
+        raise HTTPException(status_code=401, detail="Session expired")
 
 def get_headers():
     return {"Authorization": f"Token {PAPERLESS_TOKEN}"}
 
+# --- Auth Routes ---
+
+@app.get("/login", response_class=HTMLResponse)
+async def login_page(request: Request):
+    return templates.TemplateResponse("login.html", {"request": request})
+
+@app.post("/login")
+async def login(response: Response, username: str = Form(...), password: str = Form(...)):
+    with Session(engine) as session:
+        user = session.exec(select(User).where(User.username == username)).first()
+        if not user or not pwd_context.verify(password, user.hashed_password):
+            return RedirectResponse(url="/login?error=1", status_code=303)
+
+        token = jwt.encode({"sub": username, "exp": datetime.utcnow() + timedelta(hours=24)}, SECRET_KEY, algorithm=ALGORITHM)
+        target = "/setup-password" if user.is_first_login else "/"
+        resp = RedirectResponse(url=target, status_code=303)
+        resp.set_cookie(key="access_token", value=token, httponly=True)
+        return resp
+
+@app.get("/setup-password", response_class=HTMLResponse)
+async def setup_page(request: Request, user = Depends(get_current_user)):
+    # Redirect if not logged in
+    if isinstance(user, RedirectResponse):
+        return user
+    return templates.TemplateResponse("setup_password.html", {"request": request})
+
+@app.post("/setup-password")
+async def update_password(
+    request: Request, 
+    new_password: str = Form(...), 
+    confirm_password: str = Form(...),
+    username = Depends(get_current_user)
+):
+    # CRITICAL: If get_current_user redirected us, we can't process the form.
+    if isinstance(username, RedirectResponse):
+        return username
+
+    # 1. Check if passwords match
+    if new_password != confirm_password:
+        return templates.TemplateResponse("setup_password.html", {
+            "request": request, 
+            "error": "Passwords do not match! Please try again."
+        })
+
+    # 2. Save to Database
+    with Session(engine) as session:
+        # We use 'username' (the string) to find the user
+        db_user = session.exec(select(User).where(User.username == username)).first()
+        if db_user:
+            db_user.hashed_password = pwd_context.hash(new_password)
+            db_user.is_first_login = False
+            session.add(db_user)
+            session.commit()
+            
+            # Create a fresh token so they stay logged in
+            return RedirectResponse(url="/", status_code=303)
+            
+    return RedirectResponse(url="/login", status_code=303)
+
+@app.get("/logout")
+async def logout():
+    response = RedirectResponse(url="/login", status_code=302)
+    response.delete_cookie("access_token")
+    return response
+
 @app.get("/", response_class=HTMLResponse)
-async def index(request: Request):
+async def index(request: Request, user = Depends(get_current_user)):
+    if isinstance(user, RedirectResponse):
+        return user
+
     with Session(engine) as session:
         saved_searches = session.exec(select(SavedSearch)).all()
     
     headers = get_headers()
+    tags, types, corres = [], [], [] # Initialize as empty lists
+
     try:
-        tags = requests.get(f"{PAPERLESS_URL}/api/tags/", headers=headers).json().get('results', [])
+        # Debugging: Let's see what Paperless is actually saying
+        tags_resp = requests.get(f"{PAPERLESS_URL}/api/tags/", headers=headers)
+        logger.info(f"Paperless Status: {tags_resp.status_code}")
+        
+        if tags_resp.status_code == 200:
+            data = tags_resp.json()
+            tags = data.get('results', [])
+            logger.info(f"Found {len(tags)} tags")
+        else:
+            logger.error(f"Paperless API returned error: {tags_resp.text}")
+
+        # Fetch other metadata
         types = requests.get(f"{PAPERLESS_URL}/api/document_types/", headers=headers).json().get('results', [])
         corres = requests.get(f"{PAPERLESS_URL}/api/correspondents/", headers=headers).json().get('results', [])
+        
     except Exception as e:
-        print(f"Metadata Fetch Error: {e}")
-        tags, types, corres = [], [], []
+        logger.error(f"Metadata Fetch Error: {e}")
         
     return templates.TemplateResponse("index.html", {
         "request": request, 
         "saved_searches": saved_searches,
         "tags": tags,
         "types": types,
-        "correspondents": corres
+        "correspondents": corres,
+        "username": user
     })
 
 @app.post("/search")
@@ -58,15 +186,16 @@ async def search(
     correspondent: str = Form(""),
     created_start: str = Form(""),
     created_end: str = Form(""),
-    page: int = Form(1)
+    page: int = Form(1),
+    user: User = Depends(get_current_user)
 ):
     headers = get_headers()
     
-    # 1. Fetch Correspondents first to create a Name Map
+    # 1. Get Correspondents to map IDs to Names
     corres_resp = requests.get(f"{PAPERLESS_URL}/api/correspondents/", headers=headers).json()
     corres_map = {c['id']: c['name'] for c in corres_resp.get('results', [])}
 
-    # 2. Build Search Params
+    # 2. Build Paperless API Parameters
     params = {"ordering": "-created", "page": page}
     if query.strip(): params["title__icontains"] = query.strip()
     if tag: params["tags__id__all"] = tag
@@ -74,141 +203,120 @@ async def search(
     if correspondent: params["correspondent__id"] = correspondent
     if created_start: params["created__date__gte"] = created_start
     if created_end: params["created__date__lte"] = created_end
-    
-    # 3. Get Documents
-    resp = requests.get(f"{PAPERLESS_URL}/api/documents/", headers=headers, params=params)
-    data = resp.json()
-    docs = data.get('results', [])
-    
-    # 4. Inject the Name into each doc object manually
-    for doc in docs:
-        c_id = doc.get('correspondent')
-        doc['correspondent_name'] = corres_map.get(c_id, "None")
 
-    total_count = data.get('count', 0)
-    total_pages = math.ceil(total_count / 50)
-    
-    return templates.TemplateResponse("table_rows.html", {
-        "request": request, 
-        "docs": docs,
-        "current_page": page,
-        "total_pages": total_pages,
-        "PAPERLESS_URL": PAPERLESS_URL
-    })
+    # 3. Fetch the actual documents
+    docs_resp = requests.get(f"{PAPERLESS_URL}/api/documents/", headers=headers, params=params)
+    data = docs_resp.json()
+    documents = data.get('results', [])
 
-@app.post("/save-search")
-async def save_search(
-    name: str = Form(...), 
-    query: str = Form(""), 
-    tag: str = Form(""),
-    doc_type: str = Form(""),
-    correspondent: str = Form(""),
-    created_start: str = Form(""),
-    created_end: str = Form("")
-):
-    with Session(engine) as session:
-        new_search = SavedSearch(
-            name=name, query_string=query, tag_filter=tag,
-            doc_type=doc_type, correspondent=correspondent,
-            created_start=created_start, created_end=created_end
-        )
-        session.add(new_search)
-        session.commit()
-        session.refresh(new_search)
-    
-    # Return sidebar item
-    return HTMLResponse(content=f"""
-        <li class="group flex justify-between items-center p-2 hover:bg-slate-800 rounded cursor-pointer transition text-sm" id="search-{new_search.id}">
-            <div onclick="applySearch('{new_search.query_string or ''}', '{new_search.tag_filter or ''}', '{new_search.doc_type or ''}', '{new_search.correspondent or ''}', '{new_search.created_start or ''}', '{new_search.created_end or ''}')">
-                <strong class="block">{new_search.name}</strong>
-            </div>
-            <button hx-delete="/delete-search/{new_search.id}" hx-target="#search-{new_search.id}" hx-swap="outerHTML" class="opacity-0 group-hover:opacity-100 text-slate-400 hover:text-red-400 px-2 text-lg transition">&times;</button>
-        </li>
-    """)
+    # 4. Map the correspondent name onto the document object
+    for d in documents:
+        c_id = d.get('correspondent')
+        d['correspondent_name'] = corres_map.get(c_id, "None")
 
-@app.delete("/delete-search/{search_id}")
-async def delete_search(search_id: int):
-    with Session(engine) as session:
-        item = session.get(SavedSearch, search_id)
-        if item:
-            session.delete(item)
-            session.commit()
-    return HTMLResponse(content="")
+    # 5. Build the HTML rows directly (or use a partial template)
+    html_content = ""
+    for doc in documents:
+        html_content += f"""
+        <tr class="border-b hover:bg-gray-50 transition">
+            <td class="p-4"><input type="checkbox" name="selected_docs" value="{doc['id']}" class="rounded border-gray-300"></td>
+            <td class="p-4 text-sm text-gray-500">{doc['id']}</td>
+            <td class="p-4 text-sm font-medium text-gray-900">{doc['title']}</td>
+            <td class="p-4 text-sm text-gray-600">{doc['correspondent_name']}</td>
+            <td class="p-4 text-sm text-gray-500">{doc['created'][:10]}</td>
+            <td class="p-4">
+                <a href="{PAPERLESS_URL}/documents/{doc['id']}" target="_blank" class="text-indigo-600 hover:text-indigo-900 text-sm font-bold">View</a>
+            </td>
+        </tr>
+        """
+    
+    if not documents:
+        html_content = "<tr><td colspan='6' class='p-8 text-center text-gray-400'>No documents found match your filters.</td></tr>"
+
+    return HTMLResponse(content=html_content)
 
 @app.get("/export/{format}")
-async def export(
-    format: str, 
-    ids: Optional[str] = None, 
-    query: str = "", 
-    tag: str = "", 
-    doc_type: str = "", 
-    correspondent: str = "", 
-    created_start: str = "", 
-    created_end: str = ""
+async def export_documents(
+    format: str,
+    query: str = "",
+    tag: str = "",
+    doc_type: str = "",
+    correspondent: str = "",
+    created_start: str = "",
+    created_end: str = "",
+    ids: str = None,
+    user: User = Depends(get_current_user)
 ):
     headers = get_headers()
     
-    # 1. Fetch Mappings for Names (Correspondents & Custom Fields)
-    # This ensures "ID 5" becomes "Amazon" and "ID 1" becomes "Invoice Number"
-    corres_resp = requests.get(f"{PAPERLESS_URL}/api/correspondents/", headers=headers).json()
-    corres_map = {c['id']: c['name'] for c in corres_resp.get('results', [])}
-    
-    field_resp = requests.get(f"{PAPERLESS_URL}/api/custom_fields/", headers=headers).json()
-    field_map = {f['id']: f['name'] for f in field_resp.get('results', [])}
+    # 1. Fetch Mapping Data (Names for IDs) - Tags removed
+    cf_defs = requests.get(f"{PAPERLESS_URL}/api/custom_fields/", headers=headers).json()
+    corr_defs = requests.get(f"{PAPERLESS_URL}/api/correspondents/", headers=headers).json()
+    type_defs = requests.get(f"{PAPERLESS_URL}/api/document_types/", headers=headers).json()
 
-    # 2. Gather Document Data (same as before)
-    all_data = []
+    cf_map = {f['id']: f['name'] for f in cf_defs.get('results', [])}
+    corr_map = {c['id']: c['name'] for c in corr_defs.get('results', [])}
+    type_map = {t['id']: t['name'] for t in type_defs.get('results', [])}
+
+    # 2. Build Search Params
+    params = {"ordering": "-created", "page_size": 1000}
     if ids:
-        for doc_id in ids.split(','):
-            resp = requests.get(f"{PAPERLESS_URL}/api/documents/{doc_id}/", headers=headers)
-            if resp.status_code == 200: all_data.append(resp.json())
+        params["id__in"] = ids
     else:
-        params = {"ordering": "-created", "page": 1}
-        # ... (filter logic remains the same) ...
-        if query.strip(): params["title__icontains"] = query.strip()
+        if query: params["title__icontains"] = query
         if tag: params["tags__id__all"] = tag
         if doc_type: params["document_type__id"] = doc_type
         if correspondent: params["correspondent__id"] = correspondent
         if created_start: params["created__date__gte"] = created_start
         if created_end: params["created__date__lte"] = created_end
 
-        while True:
-            resp = requests.get(f"{PAPERLESS_URL}/api/documents/", headers=headers, params=params)
-            data = resp.json()
-            all_data.extend(data.get('results', []))
-            if not data.get('next'): break
-            params["page"] += 1
+    # 3. Fetch Documents
+    resp = requests.get(f"{PAPERLESS_URL}/api/documents/", headers=headers, params=params)
+    docs = resp.json().get('results', [])
 
-    # 3. Process data for the Spreadsheet
-    processed_list = []
-    for doc in all_data:
-        # Basic Info
+    # 4. Flatten Data
+    export_data = []
+    for d in docs:
+        # Standard Fields with Name Mapping (Tags column removed)
         row = {
-            "ID": doc.get("id"),
-            "Title": doc.get("title"),
-            "Correspondent": corres_map.get(doc.get("correspondent"), "None"),
-            "Created Date": doc.get("created", "")[:10],
-            "Added Date": doc.get("added", "")[:10],
+            "ID": d.get("id"),
+            "Title": d.get("title"),
+            "Correspondent": corr_map.get(d.get("correspondent"), "None"),
+            "Document_Type": type_map.get(d.get("document_type"), "None"),
+            "Created": d.get("created")[:10] if d.get("created") else "",
         }
         
-        # Add Custom Fields
-        # Paperless returns custom_fields as a list: [{"field": 1, "value": "123"}, ...]
-        for cf in doc.get("custom_fields", []):
-            field_name = field_map.get(cf['field'], f"Field_{cf['field']}")
-            row[field_name] = cf['value']
+        # Inject Custom Fields
+        for cf in d.get("custom_fields", []):
+            field_name = cf_map.get(cf.get("field"), f"Field_{cf.get('field')}")
+            row[field_name] = cf.get("value")
             
-        processed_list.append(row)
+        export_data.append(row)
 
-    if not processed_list:
-        raise HTTPException(status_code=404, detail="No data found")
+    df = pd.DataFrame(export_data)
 
-    # 4. Create File
-    df = pd.DataFrame(processed_list)
-    file_path = f"export.{format}"
-    
+    # 5. Return File
     if format == "csv":
-        df.to_csv(file_path, index=False)
-    else:
-        df.to_excel(file_path, index=False)
-        
-    return FileResponse(file_path, filename=f"paperless_export.{format}")
+        stream = io.StringIO()
+        df.to_csv(stream, index=False)
+        return StreamingResponse(
+            io.BytesIO(stream.getvalue().encode()),
+            media_type="text/csv",
+            headers={"Content-Disposition": "attachment; filename=paperless_export.csv"}
+        )
+    
+    elif format == "xlsx":
+        stream = io.BytesIO()
+        with pd.ExcelWriter(stream, engine='xlsxwriter') as writer:
+            df.to_excel(writer, index=False)
+        return StreamingResponse(
+            io.BytesIO(stream.getvalue()),
+            media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            headers={"Content-Disposition": "attachment; filename=paperless_export.xlsx"}
+        )
+
+@app.exception_handler(HTTPException)
+async def auth_exception_handler(request: Request, exc: HTTPException):
+    if exc.status_code == 401:
+        return RedirectResponse(url="/login")
+    return JSONResponse(status_code=exc.status_code, content={"detail": exc.detail})

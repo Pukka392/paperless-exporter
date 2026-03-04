@@ -3,6 +3,7 @@
 A custom dashboard for filtering, selecting, and exporting documents from **Paperless-ngx**. This tool bridges the gap between document storage and data analysis by flattening custom fields and mapping correspondent IDs to names.
 
 ## 🚀 Features
+* **Secure Auth:** JWT-based authentication with a "First Login" password setup flow.
 * **Faceted Search:** Real-time filtering by Title, Correspondent, Tags, and Types.
 * **Flattened Exports:** CSV and Excel files include human-readable Correspondent names and individual columns for every Custom Field.
 * **Surgical Export:** Toggle individual documents via checkboxes to export a custom selection.
@@ -33,22 +34,29 @@ project-folder/
 │   ├── main.py
 │   └── templates/
 │       ├── index.html
-│       └── table_rows.html
-├── .env
+│       ├── login.html
+│       └── setup_password.html
+├── data/              # Created automatically (SQLite DB location)
+├── .env               # Secrets and Configuration
 ├── docker-compose.yml
 ├── Dockerfile
 └── requirements.txt
 ```
 ## 3. Configuration
-Update the environment section in your docker-compose.yml file:
-environment:
-  - PAPERLESS_URL=http://your-paperless-ip:8000
-  - PAPERLESS_TOKEN=your_secret_api_token
+Create a .env file in the root directory and populate with your value. **Do not wrap values in quotes.**
+```text
+PAPERLESS_URL=http://your_paperless_ip_here:8000
+PAPERLESS_TOKEN=your_secret_api_token_here
+SECRET_KEY=a_long_random_string_for_security
+```
 
 ## 4. Deployment
 Run these commands in your terminal from the root folder to build and launch the application:
 ### Build and start the exporter
 ```docker-compose up -d --build```
+
+### View logs to confirm connection
+```docker-compose logs -f exporter```
 
 ### If you update your files and need to force a refresh:
 ```docker-compose up -d --build --force-recreate```
@@ -56,11 +64,12 @@ Run these commands in your terminal from the root folder to build and launch the
 ## 5. Usage
 The exporter follows these logic rules for searching and downloading data:
 * **Access:** Navigate to http://localhost:3003.
+* **Initial Login:** Use username **admin** and password **admin**. You will be prompted to set a secure password immediately.
 * **Filtering:** Sidebar changes trigger automatic table updates via HTMX.
 * **Selection:** Check boxes to "cherry-pick" documents for export.
 * **Export Logic:**
-*    If items are CHECKED: The app exports only those specific IDs.
-*    If items are UNCHECKED: The app exports every document matching your current filters across all pages.
+*  If items are CHECKED: The app exports only those specific IDs.
+*  If items are UNCHECKED: The app exports every document matching your current filters across all pages.
 * **Data Mapping:** Correspondent IDs and Custom Field IDs are automatically converted to human-readable Names in the final CSV/Excel file.
 
 # Disclaimer
